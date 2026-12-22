@@ -47,7 +47,7 @@ srt_model/
 ├── ic_memo_draft.py           # 7. Orchestrates 1-6 into a structured IC memo (Markdown)
 └── finance_utils.py           # Shared IRR/NPV/amortization helpers
 
-tests/                         # pytest suite (56 tests)
+tests/                         # pytest suite (61 tests)
 output/                        # CSV/Markdown artifacts written by each module's `main()`
 ```
 
@@ -113,6 +113,12 @@ is computed live rather than hard-coded.
    draft recommendation), with every figure pulled directly from the other
    six modules.
 
+### Two views of mezzanine loss
+
+The simulation used to say the mezzanine tranche loses about 45% on average while the waterfall said it loses nothing. Both were computed correctly but described different pools. The simulation kept every loan at its full balance for five years. The waterfall paid the pool down.
+
+`MonteCarloConfig(run_off=True)` now lets loans amortize, prepay and mature, and dates each default, so a loan can only default while it is alive and only on what is still owed. On the default pool (10,000 paths, seven years) the mezzanine expected loss is about 12%, and it is still zero on the average path of the waterfall. That last gap is real: averages hide the paths where defaults cluster. The memo shows all three side by side in section 5a. The old static view stays the default and suits a pool the bank keeps refilling.
+
 ### A note on internal consistency
 
 The Monte Carlo module (bottom-up, obligor-rating-implied PDs) and the
@@ -150,7 +156,7 @@ python -m srt_model.ic_memo_draft
 python -m pytest -v
 ```
 
-The suite (56 tests) covers portfolio generation and summary statistics,
+The suite (61 tests) covers portfolio generation and summary statistics,
 vintage curve construction, waterfall allocation logic (loss sequencing,
 notional conservation, interest/principal pay order), Monte Carlo
 reproducibility/convergence and tail-risk metric ordering, scenario math
@@ -192,7 +198,7 @@ uv run pytest -q   # runs the test suite
 
 ### Runtime
 
-The test suite (56 tests) finishes in about 12 seconds on the machine above, including any data downloads it triggers.
+The test suite (61 tests) finishes in about 12 seconds on the machine above, including any data downloads it triggers.
 
 ### Citation
 

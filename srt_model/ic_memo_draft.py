@@ -78,6 +78,13 @@ def _run_full_model(config: Optional[MemoConfig] = None) -> dict:
         config=MonteCarloConfig(n_paths=cfg.mc_paths, seed=cfg.mc_seed),
     )
 
+    # Same defaults and seed, but loans pay down and mature. Seven years covers the longest loan.
+    mc_run_off = analyze_tranche_risk(
+        portfolio,
+        original_pool_balance=summary["total_current_balance"],
+        config=MonteCarloConfig(n_paths=cfg.mc_paths, seed=cfg.mc_seed, run_off=True, horizon_years=7.0),
+    )
+
     scenario_results = run_all_scenarios(base_assumptions)
     scenario_table = summarize_scenarios(scenario_results)
 
@@ -96,6 +103,7 @@ def _run_full_model(config: Optional[MemoConfig] = None) -> dict:
         "base_assumptions": base_assumptions,
         "base_waterfall": base_waterfall,
         "mc_results": mc_results,
+        "mc_run_off": mc_run_off,
         "scenario_results": scenario_results,
         "scenario_table": scenario_table,
         "fund_rollups": fund_rollups,
@@ -213,6 +221,28 @@ def generate_memo(config: Optional[MemoConfig] = None, as_of: Optional[date] = N
         f"- Probability of full wipeout: {_fmt_pct(fl_m['prob_full_wipeout'], 1)}"
     )
 
+    # --- 5a. Reconciling the loss views ---
+    ro_pool = model["mc_run_off"]["portfolio_loss_metrics"]
+    ro_mezz = model["mc_run_off"]["tranche_loss_metrics"]["Mezzanine"]
+    mezz_w = base_waterfall["tranches"]["Mezzanine"]
+    pool_w = sum(t["cumulative_loss_absorbed"] for t in base_waterfall["tranches"].values())
+    pool_w /= summary["total_current_balance"]
+    sections.append(
+        "## 5a. Why the Loss Figures Differ\n\n"
+        "| View | Pool loss | Mezzanine loss | What it assumes |\n|---|---|---|---|\n"
+        f"| Simulation, static pool (section 5) | {_fmt_pct(pm['expected_loss_pct'])} | "
+        f"{_fmt_pct(mezz_m['expected_loss_pct'], 1)} | Every loan stays at today's balance for five years |\n"
+        f"| Simulation, run-off pool | {_fmt_pct(ro_pool['expected_loss_pct'])} | "
+        f"{_fmt_pct(ro_mezz['expected_loss_pct'], 1)} | Loans amortize, prepay and mature |\n"
+        f"| Base-case waterfall (section 4) | {_fmt_pct(pool_w)} | {_fmt_pct(mezz_w['pct_of_notional_lost'], 1)} | "
+        "One average path, no correlation |\n\n"
+        "The first gap is exposure: the static view suits a pool the bank keeps refilling, the run-off view suits "
+        "this one. The second gap is mostly averaging. On the average path losses stop inside the first-loss "
+        "tranche, but when defaults cluster they reach the mezzanine. The waterfall also uses the vintage default "
+        "rate and LGD, which are lower than the loan-level ones, and amortizes the whole pool. "
+        f"The run-off simulation puts the chance of any mezzanine loss at {_fmt_pct(ro_mezz['prob_any_loss'], 0)}."
+    )
+
     # --- 6. Scenario sensitivity ---
     mezz_scn = scenario_table[scenario_table["tranche"] == "Mezzanine"]
     scn_lines = []
@@ -255,7 +285,10 @@ def generate_memo(config: Optional[MemoConfig] = None, as_of: Optional[date] = N
     sections.append(
         "## 8. Recommendation (Draft)\n\n"
         f"Under base-case assumptions derived from the historical vintage analysis, the mezzanine "
-        f"investment generates a projected net LP IRR of {_fmt_pct(base_irr)}. Under the severe "
+        f"investment generates a projected net LP IRR of {_fmt_pct(base_irr)}. That figure assumes no loss "
+        f"of mezzanine principal, while the run-off simulation puts the expected loss at "
+        f"{_fmt_pct(ro_mezz['expected_loss_pct'], 1)}, so it should be read as the return if things go to plan "
+        f"and not as an expected return. Under the severe "
         f"stress scenario, net LP IRR moves to {_fmt_pct(severe_irr)}, reflecting the combined "
         f"effect of higher defaults, weaker recoveries, and slower prepayments (extension risk). "
         f"Key risk factors to monitor include sector concentration "

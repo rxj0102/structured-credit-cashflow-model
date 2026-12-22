@@ -67,3 +67,56 @@ def test_junior_tranches_have_higher_expected_loss_than_senior(small_portfolio):
     mezz_el = results["tranche_loss_metrics"]["Mezzanine"]["expected_loss_pct"]
     first_loss_el = results["tranche_loss_metrics"]["First-Loss"]["expected_loss_pct"]
     assert first_loss_el >= mezz_el >= senior_el
+
+
+# --- run-off pool ------------------------------------------------------------
+
+
+def _loans(n, balance=1.0, pd_1yr=0.03, lgd=0.5, term=36, seasoning=0, kind="Bullet", coupon=0.08):
+    import pandas as pd
+
+    return pd.DataFrame({
+        "current_balance": [balance] * n, "pd_1yr": [pd_1yr] * n, "lgd": [lgd] * n, "term_months": [term] * n,
+        "seasoning_months": [seasoning] * n, "amortization_type": [kind] * n, "interest_rate": [coupon] * n,
+    })
+
+
+def test_balance_factor_matches_a_level_payment_schedule():
+    from srt_model.finance_utils import level_payment_amortization
+    from srt_model.monte_carlo_risk import balance_factor
+
+    pay, bal = level_payment_amortization(100.0, 0.09, 24), 100.0
+    for _ in range(10):
+        bal -= pay - bal * 0.09 / 12
+    got = balance_factor(np.array(10.0), np.array(24.0), np.array(0.09), np.array(True), 0.0)
+    assert float(got) == pytest.approx(bal / 100.0, abs=1e-9)
+    assert float(balance_factor(np.array(24.0), np.array(24.0), np.array(0.09), np.array(False), 0.0)) == 0.0
+
+
+def test_bullet_loans_default_only_before_maturity():
+    cfg = MonteCarloConfig(n_paths=4000, rho=0.0, run_off=True, horizon_years=5.0, annual_cpr=0.0, seed=1)
+    out = simulate_portfolio_losses(_loans(400), cfg)
+    expected = 1 - (1 - 0.03) ** 3  # three year loans, even though the horizon is five
+    assert out["default_counts"].mean() / 400 == pytest.approx(expected, rel=0.02)
+    assert out["portfolio_losses"].mean() / 400 == pytest.approx(expected * 0.5, rel=0.02)
+
+
+def test_run_off_equals_static_when_nothing_matures_or_pays_down():
+    loans = _loans(300, term=600)
+    a = simulate_portfolio_losses(loans, MonteCarloConfig(n_paths=500, seed=3))
+    b = simulate_portfolio_losses(loans, MonteCarloConfig(n_paths=500, seed=3, run_off=True, annual_cpr=0.0))
+    np.testing.assert_allclose(a["portfolio_losses"], b["portfolio_losses"])
+
+
+def test_run_off_never_loses_more_than_static_on_any_path():
+    loans = _loans(300, kind="Amortizing", term=48)
+    a = simulate_portfolio_losses(loans, MonteCarloConfig(n_paths=500, seed=4))
+    b = simulate_portfolio_losses(loans, MonteCarloConfig(n_paths=500, seed=4, run_off=True))
+    assert (b["portfolio_losses"] <= a["portfolio_losses"] + 1e-9).all()
+
+
+def test_mezzanine_loss_on_the_default_pool_matches_the_readme():
+    from srt_model.loan_portfolio import generate_synthetic_portfolio
+
+    r = analyze_tranche_risk(generate_synthetic_portfolio(), config=MonteCarloConfig(run_off=True, horizon_years=7.0))
+    assert r["tranche_loss_metrics"]["Mezzanine"]["expected_loss_pct"] == pytest.approx(0.12, abs=0.01)

@@ -53,6 +53,11 @@ class MonteCarloConfig:
     rho: float = 0.15               # single-factor asset correlation
     lgd_beta_vol: float = 0.15      # relative std-dev of the LGD beta draw
     seed: Optional[int] = 2024
+    # False: every loan stays outstanding at today's balance for the whole horizon, as in a
+    # replenishing pool. True: loans amortize or mature on their own terms and prepay, so a
+    # loan can only default while it is alive and only on what is still owed.
+    run_off: bool = False
+    annual_cpr: float = 0.05        # prepayment speed, used only when run_off is True
 
 
 def _beta_params_from_mean_vol(mean: np.ndarray, rel_vol: float):
@@ -67,6 +72,20 @@ def _beta_params_from_mean_vol(mean: np.ndarray, rel_vol: float):
     a = mean * common
     b = (1 - mean) * common
     return np.clip(a, 1e-3, None), np.clip(b, 1e-3, None)
+
+
+def balance_factor(months: np.ndarray, remaining: np.ndarray, coupon: np.ndarray, amortizing: np.ndarray,
+                   annual_cpr: float) -> np.ndarray:
+    """Share of today's balance still owed after ``months``, zero once the loan has matured.
+
+    Amortizing loans follow a level payment schedule over their remaining term; bullet loans
+    owe everything until maturity. Prepayment scales both by the pool's surviving share.
+    """
+    r = coupon / 12.0
+    grow_n, grow_t = (1.0 + r) ** remaining, (1.0 + r) ** months
+    level = (grow_n - grow_t) / (grow_n - 1.0)
+    scheduled = np.where(amortizing, level, 1.0)
+    return np.where(months < remaining, scheduled * (1.0 - annual_cpr) ** (months / 12.0), 0.0)
 
 
 def simulate_portfolio_losses(
@@ -99,6 +118,12 @@ def simulate_portfolio_losses(
 
     a_lgd, b_lgd = _beta_params_from_mean_vol(lgd_mean, cfg.lgd_beta_vol)
 
+    if cfg.run_off:
+        remaining = (portfolio["term_months"] - portfolio["seasoning_months"]).to_numpy(dtype=float)
+        coupon = portfolio["interest_rate"].to_numpy()
+        amortizing = (portfolio["amortization_type"] == "Amortizing").to_numpy()
+        log_survival = np.log1p(-pd_1yr)
+
     n_paths = cfg.n_paths
     portfolio_losses = np.empty(n_paths)
     default_counts = np.empty(n_paths, dtype=int)
@@ -114,7 +139,16 @@ def simulate_portfolio_losses(
         defaults = asset_return < default_threshold[None, :]
 
         lgd_draws = rng.beta(a_lgd[None, :], b_lgd[None, :], size=(chunk, n_loans))
-        losses = np.where(defaults, balances[None, :] * lgd_draws, 0.0)
+        exposure = np.broadcast_to(balances, defaults.shape)
+        if cfg.run_off:
+            # The latent return also dates the default: P(default by t) = 1 - (1 - pd)^t, so the
+            # month is the t at which that probability equals Phi(asset_return).
+            u = np.minimum(norm.cdf(asset_return), 1.0 - 1e-12)
+            months = 12.0 * np.log1p(-u) / log_survival[None, :]
+            exposure = balances[None, :] * balance_factor(months, remaining[None, :], coupon[None, :],
+                                                          amortizing[None, :], cfg.annual_cpr)
+            defaults = defaults & (exposure > 0.0)
+        losses = np.where(defaults, exposure * lgd_draws, 0.0)
 
         portfolio_losses[path_start:path_start + chunk] = losses.sum(axis=1)
         default_counts[path_start:path_start + chunk] = defaults.sum(axis=1)
